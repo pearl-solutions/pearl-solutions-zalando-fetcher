@@ -1,639 +1,360 @@
-"""
-Email Promo Code Extractor
+"""Extract Zalando promotions from Gmail without modifying the mailbox."""
 
-This module extracts promotional codes from emails via IMAP and saves them to CSV.
-Supports multiple code formats and email providers with automatic reconnection
-and error handling.
-"""
-
+import argparse
 import csv
-import email
 import imaplib
-import os
+import json
 import re
+import ssl
 import time
-from datetime import datetime
-from email.header import decode_header
+from collections import Counter
+from datetime import date, timedelta
+from email import policy
+from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
-
-
-def save_code_to_csv(email_addr, code, email_date, filename="codes.csv"):
-    """
-    Save extracted promo code to CSV file.
-
-    Creates a new CSV file with headers if it doesn't exist, otherwise appends
-    to the existing file. Each row contains the recipient email, extracted code,
-    and the date when the email was received.
-
-    Args:
-        email_addr (str): Email address that received the promo code.
-        code (str): Promo code extracted from the email body.
-        email_date (str): Date and time when the email was received (format: YYYY-MM-DD HH:MM:SS).
-        filename (str, optional): Output CSV filename. Defaults to "codes.csv".
-
-    Returns:
-        None
-
-    Raises:
-        IOError: If the file cannot be written to.
-        ValueError: If email_addr or code are None or empty.
-    """
-    if not email_addr or not code:
-        raise ValueError("Email address and code cannot be empty")
-
-    file_exists = os.path.isfile(filename)
-
-    with open(filename, mode="a", newline="", encoding="utf-8") as csvfile:
-        writer = csv.writer(csvfile)
-
-        if not file_exists:
-            writer.writerow(["email", "code", "received_date"])
-
-        writer.writerow([email_addr, code, email_date])
-
-
-def validate_email(email_addr) -> bool:
-    """
-    Validate email address format using regex pattern.
-
-    Checks if the provided string matches a standard email format pattern.
-    Does not verify if the email actually exists.
-
-    Args:
-        email_addr (str): Email address to validate.
-
-    Returns:
-        bool: True if email format is valid, False otherwise.
-
-    Example:
-        >>> validate_email("user@example.com")
-        True
-        >>> validate_email("invalid.email")
-        False
-    """
-    pattern = r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
-    return re.match(pattern, email_addr) is not None
-
-
-def validate_date(date_string) -> datetime | None:
-    """
-    Validate and parse date string in YYYY-MM-DD format.
-
-    Attempts to parse the provided date string and returns a datetime object
-    if successful. Used to ensure user provides properly formatted start dates.
-
-    Args:
-        date_string (str): Date string to validate (format: YYYY-MM-DD).
-
-    Returns:
-        datetime.datetime: Parsed datetime object if valid, None otherwise.
-
-    Example:
-        >>> validate_date("2026-01-27")
-        datetime.datetime(2026, 1, 27, 0, 0)
-        >>> validate_date("01-27-2026")
-        None
-    """
-    try:
-        return datetime.strptime(date_string, "%Y-%m-%d")
-    except ValueError:
-        return None
-
-
-def get_user_inputs() -> dict:
-    """
-    Collect and validate user inputs for IMAP configuration interactively.
-
-    Prompts the user to enter IMAP server details, email credentials, date range,
-    search criteria, and mailbox folder. Provides sensible defaults for common
-    configurations (Gmail) and validates all inputs before returning.
-
-    Returns:
-        dict: Configuration dictionary containing:
-            - imap_server (str): IMAP server address (default: imap.gmail.com)
-            - email (str): Validated email address
-            - password (str): Account password/app password
-            - start_date (datetime): Start date for email search
-            - subject_keyword (str): Subject line keyword to filter emails
-            - mailbox (str): Mailbox folder path (default: [Gmail]/Spam)
-
-    Raises:
-        KeyboardInterrupt: If user cancels input with Ctrl+C.
-
-    Notes:
-        - Email address format is validated before accepting.
-        - Password cannot be empty.
-        - Date must be in YYYY-MM-DD format.
-        - Can be interrupted at any time with Ctrl+C.
-    """
-    print("\n=== Email Promo Code Extractor Configuration ===\n")
-
-    try:
-        imap_server = input("IMAP Server (default: imap.gmail.com): ").strip()
-        if not imap_server:
-            imap_server = "imap.gmail.com"
-
-        while True:
-            email_addr = input("Email address: ").strip()
-            if validate_email(email_addr):
-                break
-            print("Invalid email format. Please try again.")
-
-        while True:
-            password = input("Password or App Password: ").strip()
-            if password:
-                break
-            print("Password cannot be empty.")
-
-        while True:
-            date_input = input("Start date (YYYY-MM-DD, example: 2026-01-27): ").strip()
-            start_date = validate_date(date_input)
-            if start_date:
-                break
-            print("Invalid date format. Please use YYYY-MM-DD.")
-
-        subject_keyword = input("Subject keyword to search (default: 20%): ").strip()
-        if not subject_keyword:
-            subject_keyword = "20%"
-
-        mailbox = input("Mailbox folder (default: [Gmail]/Spam): ").strip()
-        if not mailbox:
-            mailbox = "[Gmail]/Spam"
-
-        return {
-            "imap_server": imap_server,
-            "email": email_addr,
-            "password": password,
-            "start_date": start_date,
-            "subject_keyword": subject_keyword,
-            "mailbox": mailbox,
-        }
-
-    except KeyboardInterrupt:
-        raise
-
-
-def connect_imap(imap_server, email_addr, password) -> imaplib.IMAP4_SSL:
-    """
-    Establish IMAP connection with automatic retry on simultaneous connection limit.
-
-    Attempts to connect to the specified IMAP server and authenticate with
-    provided credentials. If the server returns a "too many simultaneous connections"
-    error, waits 30 seconds before retrying.
-
-    Args:
-        imap_server (str): IMAP server address (e.g., imap.gmail.com).
-        email_addr (str): Email address for authentication.
-        password (str): Account password or app-specific password.
-
-    Returns:
-        imaplib.IMAP4_SSL: Connected and authenticated IMAP connection object.
-
-    Raises:
-        imaplib.IMAP4.error: If authentication fails or server is unreachable.
-        socket.error: If network connection cannot be established.
-
-    Notes:
-        - Uses SSL/TLS encryption for connection security.
-        - Automatically handles temporary connection limits with exponential backoff.
-    """
-    try:
-        mail = imaplib.IMAP4_SSL(imap_server)
-        mail.login(email_addr, password)
-        return mail
-    except imaplib.IMAP4.error as e:
-        if b"Too many simultaneous connections" in str(e).encode():
-            print(
-                "Too many simultaneous connections. Waiting 30 seconds before retry..."
-            )
-            time.sleep(30)
-            mail = imaplib.IMAP4_SSL(imap_server)
-            mail.login(email_addr, password)
-            return mail
-        else:
-            raise
-
-
-def extract_promo_code(body) -> str | None:
-    """
-    Extract promo code from email body using multiple pattern matching strategies.
-
-    Attempts to find a promo code by trying several regex patterns in order
-    of specificity. Falls back to more general patterns if specific ones don't match.
-    Supports codes embedded in HTML tags, preceded by keywords, or standalone.
-
-    Args:
-        body (str): Email body content (may contain HTML).
-
-    Returns:
-        str: Extracted promo code (10 uppercase alphanumeric characters),
-             or None if no code is found.
-
-    Notes:
-        Code format expected: 10 uppercase alphanumeric characters (e.g., W79UQJ8892).
-        To support different formats, modify the regex patterns or the {10} quantifier.
-
-    Pattern strategies (in order):
-        1. Inside <td> HTML tags
-        2. Inside any HTML tag
-        3. Preceded by code-related keywords
-        4. No generic fallback (prevents false positives)
-    """
-    if not body:
-        return None
-
-    patterns = [
-        (r"<td[^>]*>([A-Z0-9]{10})</td>", "TD HTML tag"),
-        (r"<[^>]*>([A-Z0-9]{10})<", "Generic HTML tag"),
-        (
-            r"(?:code|promo|discount|coupon)[\s:]*([A-Z0-9]{10})",
-            "Promo keyword",
-        ),
-    ]
-
-    for pattern, strategy_name in patterns:
-        match = re.search(pattern, body, re.IGNORECASE)
-        if match:
-            return match.group(1)
-
-    return None
-
-
-def extract_email_from_header(header) -> str | None:
-    """
-    Extract the first valid email address from an email header field.
-
-    Generic helper function to extract email addresses from To, From, Cc, Bcc,
-    or other header fields which may contain multiple email addresses or additional
-    formatting (like display names).
-
-    Args:
-        header (str): Content of an email header field (To, From, Cc, Bcc, etc.).
-
-    Returns:
-        str: First valid email address found, or None if no valid email exists.
-
-    Example:
-        >>> extract_email_from_header("user@example.com")
-        'user@example.com'
-        >>> extract_email_from_header("John Doe <john@example.com>")
-        'john@example.com'
-        >>> extract_email_from_header("alice@example.com, bob@example.com")
-        'alice@example.com'
-    """
-    if not header:
-        return None
-
-    emails_found = re.findall(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", header)
-    return emails_found[0] if emails_found else None
-
-
-def extract_recipient_email(to_header, from_header, imap_email) -> str | None:
-    """
-    Extract the recipient email address with intelligent fallback logic.
-
-    Attempts to extract a valid recipient email from the To header. If the To
-    header is empty or matches the IMAP account email, falls back to extracting
-    the sender's email from the From header. This handles cases where emails
-    are sent to the account itself (e.g., promotional emails from vendors), where
-    the actual relevant email address is the sender, not the recipient.
-
-    Args:
-        to_header (str): Content of the email's To header field.
-        from_header (str): Content of the email's From header field.
-        imap_email (str): The IMAP account email address used for login.
-
-    Returns:
-        str: Valid email address to associate with the promo code, or None if
-             no valid email is found. Prioritizes To header unless it matches
-             imap_email, in which case uses From header.
-
-    Example:
-        >>> extract_recipient_email("customer@example.com", "promo@zalando.com", "account@gmail.com")
-        'customer@example.com'
-        >>> extract_recipient_email("account@gmail.com", "promo@zalando.com", "account@gmail.com")
-        'promo@zalando.com'
-        >>> extract_recipient_email("", "sender@example.com", "account@gmail.com")
-        'sender@example.com'
-
-    Notes:
-        - Email comparison is case-insensitive
-        - If To header is the IMAP account, assumes email was sent TO the account
-          and uses From (sender) as the relevant contact
-        - Returns None only if both To and From are invalid or missing
-    """
-    to_email = extract_email_from_header(to_header)
-
-    if to_email and to_email.lower() != imap_email.lower():
-        return to_email
-
-    from_email = extract_email_from_header(from_header)
-    return from_email if from_email else None
-
-
-def extract_email_body(msg) -> str:
-    """
-    Extract plain text content from email message.
-
-    Handles both multipart and single-part messages. For multipart messages,
-    prioritizes plain text content over HTML. Automatically detects and decodes
-    character encoding, with UTF-8 as fallback.
-
-    Args:
-        msg (email.message.Message): Parsed email message object.
-
-    Returns:
-        str: Extracted plain text body, or empty string if extraction fails.
-
-    Notes:
-        - Multipart emails: iterates through parts and extracts first text/plain
-        - Single-part emails: extracts payload directly
-        - Uses error="replace" to handle encoding issues gracefully
-    """
-    body = ""
-
-    if msg.is_multipart():
-        for part in msg.walk():
-            content_type = part.get_content_type()
-            content_disposition = str(part.get("Content-Disposition", ""))
-
-            if content_type == "text/plain" and "attachment" not in content_disposition:
-                charset = part.get_content_charset() or "utf-8"
-                try:
-                    body = part.get_payload(decode=True).decode(
-                        charset, errors="replace"
-                    )
-                    break
-                except Exception:
-                    continue
-    else:
-        charset = msg.get_content_charset() or "utf-8"
-        try:
-            body = msg.get_payload(decode=True).decode(charset, errors="replace")
-        except Exception:
-            pass
-
-    return body
-
-
-def get_email_date(msg) -> str:
-    """
-    Extract and format the email's received date.
-
-    Parses the Date header from the email and formats it as a human-readable
-    timestamp. Falls back to current time if parsing fails.
-
-    Args:
-        msg (email.message.Message): Parsed email message object.
-
-    Returns:
-        str: Formatted date and time (format: YYYY-MM-DD HH:MM:SS).
-
-    Notes:
-        - Handles various date formats from different email servers
-        - Fallback to current time ensures a value is always returned
-    """
-    email_date_str = msg.get("Date")
-    try:
-        email_date = parsedate_to_datetime(email_date_str)
-        return email_date.strftime("%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def process_email_message(mail, msg_num, config) -> dict:
-    """
-    Fetch, parse, and process a single email message.
-
-    Retrieves an email by its message number, extracts the recipient address,
-    email date, and body content, then searches for promo codes.
-    Saves found codes to CSV only if a valid recipient email is found.
-
-    Args:
-        mail (imaplib.IMAP4_SSL): Active IMAP connection.
-        msg_num (bytes): Message number/UID from IMAP server.
-        config (dict): Configuration dictionary containing at least 'email' key.
-
-    Returns:
-        dict: Result dictionary containing:
-            - success (bool): True if message was processed without errors
-            - code_found (bool): True if a promo code was extracted and saved
-            - code (str): Extracted code, or None
-            - email (str): Recipient email address, or None
-            - error (str): Error message if applicable, or None
-
-    Notes:
-        - Code is only saved if both recipient_email and code are valid
-        - If recipient_email cannot be determined, code is not saved
-    """
-    try:
-        status, msg_data = mail.fetch(msg_num, "(RFC822)")
-
-        if status != "OK":
-            return {
-                "success": False,
-                "code_found": False,
-                "error": f"Fetch failed: {status}",
-            }
-
-        raw_email = msg_data[0][1]
-        msg = email.message_from_bytes(raw_email)
-
-        subject, encoding = decode_header(msg.get("Subject", ""))[0]
-        if isinstance(subject, bytes):
-            subject = subject.decode(encoding or "utf-8")
-
-        to_header = msg.get("To", "")
-        from_header = msg.get("From", "")
-        recipient_email = extract_recipient_email(
-            to_header, from_header, config["email"]
+from getpass import getpass
+from html.parser import HTMLParser
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+
+FIELDS = ("email", "code", "receive_date", "promo_type", "notes")
+PARSER = BytesParser(policy=policy.default)
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+ADDRESS = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+ZALANDO_DOMAIN = re.compile(
+    r"(?:[a-z0-9-]+\.)*zalando\.(?:[a-z]{2,3}|co\.[a-z]{2})", re.IGNORECASE
+)
+PROMO_TYPE = re.compile(r"(?<![\d.,])(30|25|20)\s*%")
+PROMO_CODE = re.compile(
+    r"(?i:\b(?:votre\s+code(?:\s+(?:promo(?:tionnel)?|de\s+r[ée]duction))?"
+    r"|your\s+code|(?:your\s+)?(?:promo(?:tional)?\s+code|discount\s+code|coupon\s+code)"
+    r"|(?:code(?:\s+promo)?|promo|discount|coupon)(?=\s*[:：])))"
+    r"\s*\**\s*[:：]?\s*\**\s*([A-Z0-9]{10})(?![\w-])"
+)
+FORWARD_FROM = re.compile(r"^\s*(?:De|From|Von)\s*:\s*([^\n]+)", re.I | re.M)
+FORWARD_TO = re.compile(r"^\s*(?:À|A|To|An)\s*:\s*([^\n]+)", re.I | re.M)
+FORWARD_SUBJECT = re.compile(r"^\s*(?:Objet|Subject|Betreff)\s*:\s*([^\n]+)", re.I | re.M)
+
+
+class VisibleText(HTMLParser):
+    """Keep line breaks so inline forwarded headers remain distinguishable."""
+
+    blocks = {"br", "div", "p", "tr", "td", "li", "blockquote", "h1", "h2", "h3"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.hidden = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"head", "style", "script"}:
+            self.hidden = tag
+        elif tag in self.blocks and not self.hidden:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag == self.hidden:
+            self.hidden = None
+        elif tag in self.blocks and not self.hidden:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def extract_email_from_header(header):
+    if hasattr(header, "addresses"):
+        return next(
+            (address.addr_spec for address in header.addresses if address.domain),
+            None,
         )
-
-        email_date = get_email_date(msg)
-        body = extract_email_body(msg)
-        code = extract_promo_code(body)
-
-        if code and recipient_email:
-            save_code_to_csv(recipient_email, code, email_date)
-            return {
-                "success": True,
-                "code_found": True,
-                "code": code,
-                "email": recipient_email,
-            }
-
-        if code and not recipient_email:
-            return {
-                "success": True,
-                "code_found": False,
-                "email": None,
-                "error": "Code found but no valid recipient email",
-            }
-
-        return {"success": True, "code_found": False, "email": recipient_email}
-
-    except Exception as e:
-        return {"success": False, "code_found": False, "error": str(e)}
+    match = ADDRESS.search(str(header or ""))
+    return match.group() if match else None
 
 
-def extract_codes(config):
-    """
-    Main function to extract promo codes from emails via IMAP.
+def is_zalando_sender(header):
+    sender = extract_email_from_header(header)
+    return sender is not None and ZALANDO_DOMAIN.fullmatch(sender.rsplit("@", 1)[1]) is not None
 
-    Connects to the specified IMAP server, searches for emails matching the
-    given criteria, extracts promo codes from each message, and saves
-    them to a CSV file. Handles connection timeouts, network errors, and
-    implements automatic reconnection every 50 messages.
 
-    Args:
-        config (dict): Configuration dictionary containing:
-            - imap_server (str): IMAP server address
-            - email (str): Email account to log in
-            - password (str): Account password
-            - start_date (datetime): Earliest date to search
-            - subject_keyword (str): Subject line filter
-            - mailbox (str): Mailbox folder to search
+def extract_recipient_email(msg, imap_email):
+    for header in ("X-Original-To", "To", "Envelope-To", "Delivered-To"):
+        recipient = extract_email_from_header(msg.get(header))
+        if recipient:
+            return recipient
+    return imap_email
 
-    Returns:
-        None (results are written to codes.csv)
 
-    Output:
-        Prints processing status, progress, and summary to console.
-        Creates or appends to codes.csv with extracted promo codes.
-
-    Notes:
-        - Automatically reconnects every 50 messages to avoid server timeouts
-        - Implements 0.1 second delay between message processing for rate limiting
-        - Handles multipart and single-part email formats
-        - Gracefully continues on individual message errors
-    """
-    date_imap = config["start_date"].strftime("%d-%b-%Y")
-
-    print("\nConnecting to email server...")
-
-    mail = connect_imap(config["imap_server"], config["email"], config["password"])
-
-    print(f"Selecting mailbox: {config['mailbox']}")
-    mail.select(config["mailbox"])
-
-    search_query = f'(SINCE {date_imap} SUBJECT "{config["subject_keyword"]}")'
-    status, search_data = mail.search(None, search_query)
-
-    if status != "OK":
-        print("Error in search query. Exiting.")
-        mail.close()
-        mail.logout()
-        return
-
-    message_ids = search_data[0].split()
-    print(
-        f"Found {len(message_ids)} messages with '{config['subject_keyword']}' in subject.\n"
-    )
-
-    if len(message_ids) == 0:
-        print("No messages to process. Exiting.")
-        mail.close()
-        mail.logout()
-        return
-
-    processed = 0
-    codes_found = 0
-    codes_skipped = 0
-    errors = 0
-
-    for msg_num in message_ids:
-        try:
-            if processed > 0 and processed % 50 == 0:
-                print(
-                    f"Reconnecting... ({processed} processed, {codes_found} codes found)"
-                )
-                try:
-                    mail.close()
-                    mail.logout()
-                except Exception:
-                    pass
-                time.sleep(1)
-                mail = connect_imap(
-                    config["imap_server"], config["email"], config["password"]
-                )
-                mail.select(config["mailbox"])
-
-            if processed % 10 == 0:
-                print(f"[{processed}] Processing messages...")
-
-            result = process_email_message(mail, msg_num, config)
-
-            if not result["success"]:
-                errors += 1
-                if result.get("error"):
-                    print(f"Error processing message: {result['error']}")
-            elif result["code_found"]:
-                codes_found += 1
-                print(f"Code extracted: {result['code']} ({result['email']})")
-            elif result.get("error"):
-                codes_skipped += 1
-                print(f"Skipped: {result['error']}")
-
-            processed += 1
-            time.sleep(0.1)
-
-        except Exception as e:
-            print(f"Error fetching message {msg_num}: {e}")
-            errors += 1
-
-            try:
-                mail.close()
-                mail.logout()
-            except Exception:
-                pass
-
-            time.sleep(5)
-
-            try:
-                mail = connect_imap(
-                    config["imap_server"], config["email"], config["password"]
-                )
-                mail.select(config["mailbox"])
-            except Exception as reconnect_error:
-                print(f"Reconnection failed: {reconnect_error}")
-                continue
-
-            processed += 1
-
+def decode_body(part):
+    data = part.get_payload(decode=True) or b""
     try:
-        mail.close()
-        mail.logout()
-    except Exception:
-        pass
+        body = data.decode(part.get_content_charset() or "utf-8", errors="replace")
+    except LookupError:
+        body = data.decode("utf-8", errors="replace")
+    if part.get_content_type() == "text/html":
+        parser = VisibleText()
+        parser.feed(body)
+        parser.close()
+        body = "".join(parser.parts)
+    return re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff]", "", body)
 
-    print(f"\n{'=' * 50}")
-    print("Processing Complete")
-    print(f"Total messages processed: {processed}")
-    print(f"Codes successfully extracted: {codes_found}")
-    print(f"Codes skipped (no valid recipient): {codes_skipped}")
-    print(f"Errors encountered: {errors}")
-    print(f"{'=' * 50}\n")
+
+def message_parts(msg):
+    """Yield only parts at this message level, leaving forwarded messages intact."""
+    if msg.get_content_maintype() == "multipart":
+        for part in msg.iter_parts():
+            yield from message_parts(part)
+    else:
+        yield msg
+
+
+def forwarded_sections(body, imap_email):
+    # Quoted text forwards can prefix each line with one or more ">" characters.
+    body = re.sub(r"(?m)^[ \t]*(?:>[ \t]*)+", "", body)
+    headers = list(FORWARD_FROM.finditer(body))
+    for index, header in enumerate(headers):
+        if not is_zalando_sender(header.group(1)):
+            continue
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(body)
+        section = body[header.end():end]
+        # Outlook and Gmail can put blank lines between forwarded header fields.
+        header_lines = [line for line in section.splitlines() if line.strip()][:8]
+        header_block = "\n".join(header_lines)
+        to_match = FORWARD_TO.search(header_block)
+        subject_match = FORWARD_SUBJECT.search(header_block)
+        recipient = extract_email_from_header(to_match.group(1)) if to_match else None
+        subject = subject_match.group(1) if subject_match else ""
+        yield recipient or imap_email, subject, section
+
+
+def promotions_in_body(recipient, subject, body):
+    subject_discount = PROMO_TYPE.search(subject)
+    for match in PROMO_CODE.finditer(body):
+        discount = subject_discount
+        if not discount:
+            # The templates put the advertised discount shortly before the code.
+            preceding = list(PROMO_TYPE.finditer(body, 0, match.start()))
+            discount = preceding[-1] if preceding else PROMO_TYPE.search(body, match.end())
+        if discount:
+            yield recipient, match.group(1), discount.group(1)
+
+
+def extract_promotions(msg, imap_email):
+    """Return (recipient, code, type) triples for Zalando messages and forwards."""
+    direct = is_zalando_sender(msg.get("From"))
+    subject = str(msg.get("Subject", ""))
+    parts = list(message_parts(msg))
+    for part in parts:
+        if part.get_content_type() == "message/rfc822":
+            for attached in part.get_payload():
+                yield from extract_promotions(attached, imap_email)
+        elif (part.get_filename() or "").lower().endswith(".eml"):
+            data = part.get_payload(decode=True)
+            if data:
+                yield from extract_promotions(PARSER.parsebytes(data), imap_email)
+
+    # Plain and HTML are usually two renditions of the same offer.
+    for content_type in ("text/plain", "text/html"):
+        found = False
+        for part in parts:
+            if part.get_content_type() != content_type or part.is_attachment():
+                continue
+            body = decode_body(part)
+            if direct:
+                sections = [(extract_recipient_email(msg, imap_email), subject, body)]
+            else:
+                sections = forwarded_sections(body, imap_email)
+            for recipient, original_subject, section in sections:
+                for promotion in promotions_in_body(recipient, original_subject, section):
+                    yield promotion
+                    found = True
+        if found:
+            break
+
+
+def connect_imap(config):
+    for attempt in range(2):
+        mail = imaplib.IMAP4_SSL(
+            config.get("imap_server", "imap.gmail.com"),
+            port=config.get("imap_port", imaplib.IMAP4_SSL_PORT),
+            ssl_context=ssl.create_default_context(),
+            timeout=60,
+        )
+        try:
+            mail.login(config["email"], config["password"])
+            return mail
+        except imaplib.IMAP4.error as error:
+            mail.shutdown()
+            if attempt or "too many simultaneous connections" not in str(error).lower():
+                raise
+            print("Connection limit reached. Retrying in 30 seconds.", flush=True)
+            time.sleep(30)
+
+
+def mailboxes(mail, requested):
+    if requested:
+        return ['"' + folder.replace("\\", "\\\\").replace('"', '\\"') + '"' for folder in requested]
+    status, folders = mail.list()
+    if status != "OK":
+        raise RuntimeError("Could not list IMAP folders")
+    for folder in folders:
+        match = re.match(rb'^\(([^)]*)\)\s+(?:"[^"]*"|NIL)\s+(.+)$', folder or b"")
+        if match and b"\\junk" in match.group(1).lower().split():
+            return ["INBOX", match.group(2).decode("ascii")]
+    if "X-GM-EXT-1" in mail.capabilities:
+        return ["INBOX", '"[Gmail]/Spam"']
+    return ["INBOX"]
+
+
+def search_uids(mail, since):
+    # IMAP compares the server's calendar date. Include the adjacent day and
+    # apply the exact local date to INTERNALDATE below.
+    day = since - timedelta(days=1)
+    imap_date = f"{day.day:02}-{MONTHS[day.month - 1]}-{day.year:04}"
+    criteria = ["OR", "FROM", '"zalando"', "TEXT", '"zalando"']
+    if "X-GM-EXT-1" in mail.capabilities:
+        criteria = ["OR", *criteria, "X-GM-RAW", '"has:attachment"']
+    status, data = mail.uid("SEARCH", None, "SINCE", imap_date, *criteria)
+    if status != "OK":
+        raise RuntimeError("IMAP message search failed")
+    return (data[0] or b"").split()
+
+
+def fetch_batch(mail, uids):
+    status, data = mail.uid("FETCH", b",".join(uids), "(UID INTERNALDATE BODY.PEEK[])")
+    if status != "OK":
+        raise RuntimeError("IMAP message download failed")
+    found = set()
+    for item in data:
+        if not isinstance(item, tuple):
+            continue
+        metadata, raw = item
+        uid = re.search(rb"\bUID (\d+)\b", metadata)
+        internal_date = re.search(rb'\bINTERNALDATE "([^"]+)"', metadata)
+        if not uid or not internal_date:
+            raise RuntimeError("IMAP response is missing a UID or receipt date")
+        found.add(uid.group(1))
+        received = parsedate_to_datetime(internal_date.group(1).decode("ascii"))
+        yield received.astimezone(), raw
+    if found != set(uids):
+        raise RuntimeError("Some IMAP messages changed folders during the download")
+
+
+def extract_codes(config, since, requested_folders=None):
+    rows = {}
+    with connect_imap(config) as mail:
+        for folder in mailboxes(mail, requested_folders):
+            status, _ = mail.select(folder, readonly=True)
+            if status != "OK":
+                raise RuntimeError(f"Could not open {folder}")
+            uids = search_uids(mail, since)
+            print(f"{folder}: {len(uids)} candidates", flush=True)
+            candidates = accepted = matched = unparsed_offers = 0
+            for offset in range(0, len(uids), 25):
+                for received, raw in fetch_batch(mail, uids[offset:offset + 25]):
+                    candidates += 1
+                    if received.date() < since:
+                        continue
+                    accepted += 1
+                    msg = PARSER.parsebytes(raw)
+                    promotions = list(extract_promotions(msg, config["email"]))
+                    if promotions:
+                        matched += 1
+                    elif (
+                        is_zalando_sender(msg.get("From"))
+                        and PROMO_TYPE.search(str(msg.get("Subject", "")))
+                    ):
+                        unparsed_offers += 1
+                    for recipient, code, promo_type in promotions:
+                        key = recipient.casefold(), code
+                        if key not in rows or received < rows[key][0]:
+                            rows[key] = received, recipient, code, promo_type
+                if offset % 250 == 225:
+                    print(f"{folder}: {candidates}/{len(uids)} candidates checked", flush=True)
+            print(
+                f"{folder}: {accepted} candidates in range, {matched} promo messages, "
+                f"{unparsed_offers} Zalando messages with a percentage in the subject "
+                "and no recognized code.",
+                flush=True,
+            )
+    return sorted(rows.values())
+
+
+def save_codes_to_csv(rows, path):
+    temporary_path = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", suffix=".csv",
+            dir=path.parent, delete=False,
+        ) as stream:
+            temporary_path = Path(stream.name)
+            writer = csv.writer(stream)
+            writer.writerow(FIELDS)
+            for received, recipient, code, promo_type in rows:
+                writer.writerow([recipient, code, received.isoformat(timespec="seconds"), promo_type, ""])
+        temporary_path.replace(path)
+    finally:
+        if temporary_path:
+            temporary_path.unlink(missing_ok=True)
 
 
 def main():
-    """
-    Main entry point for the application.
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("config.json"),
+                        help="Local JSON configuration file (default: config.json)")
+    parser.add_argument("--since", type=date.fromisoformat, help="Inclusive local date (YYYY-MM-DD)")
+    parser.add_argument("--output", type=Path, default=Path("codes.csv"))
+    parser.add_argument("--mailbox", action="append", help="Override IMAP folders (repeatable)")
+    args = parser.parse_args()
 
-    Orchestrates the interactive configuration process and promo code extraction workflow.
-    Handles keyboard interrupts gracefully and provides error reporting.
-
-    Raises:
-        KeyboardInterrupt: Handled internally and reported to user.
-        Exception: Caught and reported with traceback for debugging.
-    """
-    try:
-        config = get_user_inputs()
-        extract_codes(config)
-    except KeyboardInterrupt:
-        print("\n\nOperation cancelled by user.")
-    except Exception as e:
-        print(f"\nAn error occurred: {e}")
-        raise
+    if args.config.is_file() or args.config != Path("config.json"):
+        try:
+            config = json.loads(args.config.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError):
+            parser.error(f"Cannot read configuration file {args.config} as UTF-8.")
+        except json.JSONDecodeError as error:
+            parser.error(f"Invalid JSON in {args.config} at line {error.lineno}, column {error.colno}.")
+        if not isinstance(config, dict):
+            parser.error("The configuration must be a JSON object.")
+    else:
+        config = {
+            "imap_server": input("IMAP server [imap.gmail.com]: ").strip() or "imap.gmail.com",
+            "email": input("Email address: ").strip(),
+        }
+    server = config.get("imap_server", "imap.gmail.com")
+    if not isinstance(server, str) or not server.strip():
+        parser.error("imap_server must be a non-empty hostname.")
+    config["imap_server"] = server.strip()
+    port = config.get("imap_port", imaplib.IMAP4_SSL_PORT)
+    if type(port) is not int or not 1 <= port <= 65535:
+        parser.error("imap_port must be an integer between 1 and 65535.")
+    address = config.get("email")
+    if not isinstance(address, str) or not address.strip():
+        parser.error("The configuration needs a non-empty email address.")
+    config["email"] = address.strip()
+    password = config.get("password", "")
+    if not isinstance(password, str):
+        parser.error("password must be a string.")
+    config["password"] = password or getpass("Password or app password: ")
+    if not config["password"]:
+        parser.error("A password or app password is required.")
+    since = args.since or date.fromisoformat(
+        config.get("start_date") or input("Start date (YYYY-MM-DD): ").strip()
+    )
+    for attempt in range(2):
+        try:
+            rows = extract_codes(config, since, args.mailbox)
+            break
+        except (imaplib.IMAP4.abort, OSError):
+            if attempt:
+                raise
+            print("IMAP connection interrupted. Retrying the scan.", flush=True)
+            time.sleep(2)
+    save_codes_to_csv(rows, args.output)
+    counts = Counter(row[3] for row in rows)
+    print(f"{len(rows)} unique codes written to {args.output} ({dict(sorted(counts.items()))}).")
 
 
 if __name__ == "__main__":

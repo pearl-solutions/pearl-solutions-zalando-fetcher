@@ -48,9 +48,15 @@ venv.bak/
 *.log
 
 # Configuration files with credentials
+/config.json
+/config.*.json
+!/config.example.json
 config.ini
 .env
 secrets.json
+
+# Local email samples
+/template/
 
 # Test files
 test_*.py
