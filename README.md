@@ -24,9 +24,11 @@ If `config.json` is absent, the script prompts for the server and credentials. T
 ## CSV output
 
 ```csv
-email,code,receive_date,promo_type,notes
-customer@example.com,ABC1234XYZ,2026-11-04T09:03:00+01:00,20,
+email,code,receive_date,promo_type,order_type,notes
+customer@example.com,ABC1234XYZ,2026-11-04T09:03:00+01:00,20,premiere_commande,
 ```
+
+The `order_type` column contains `premiere_commande` for a first order, `prochaine_commande` for a next order, or `indetermine` when the order type cannot be confirmed. The extractor checks the original subject and body for French or English wording. For ambiguous reminders, it checks earlier emails for the same recipient, code, and discount. The exported rows still follow the requested start date.
 
 The recipient comes from the original message when available, including inline and attached forwards. The IMAP receipt timestamp is formatted in the local time zone with its UTC offset. Repeated copies of the same code for the same address are consolidated under the earliest receipt timestamp found in the scan. Each successful run replaces the output file and initializes the notes column empty.
 

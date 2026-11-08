@@ -18,7 +18,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
-FIELDS = ("email", "code", "receive_date", "promo_type", "notes")
+FIELDS = ("email", "code", "receive_date", "promo_type", "order_type", "notes")
 PARSER = BytesParser(policy=policy.default)
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 ADDRESS = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -26,6 +26,14 @@ ZALANDO_DOMAIN = re.compile(
     r"(?:[a-z0-9-]+\.)*zalando\.(?:[a-z]{2,3}|co\.[a-z]{2})", re.IGNORECASE
 )
 PROMO_TYPE = re.compile(r"(?<![\d.,])(30|25|20)\s*%")
+ORDER_TYPE = re.compile(
+    r"\b(?:(?P<premiere_commande>(?:premi[eè]re|1(?:re|ère))\s+commande"
+    r"|premier\s+achat|first\s+(?:order|purchase))"
+    r"|(?P<prochaine_commande>prochaine\s+commande"
+    r"|prochain\s+achat|next\s+(?:order|purchase)))\b",
+    re.IGNORECASE,
+)
+UNKNOWN_ORDER = "indetermine"
 PROMO_CODE = re.compile(
     r"(?i:\b(?:votre\s+code(?:\s+(?:promo(?:tionnel)?|de\s+r[ée]duction))?"
     r"|your\s+code|(?:your\s+)?(?:promo(?:tional)?\s+code|discount\s+code|coupon\s+code)"
@@ -129,8 +137,14 @@ def forwarded_sections(body, imap_email):
         yield recipient or imap_email, subject, section
 
 
+def order_type_in(text):
+    types = {match.lastgroup for match in ORDER_TYPE.finditer(text)}
+    return types.pop() if len(types) == 1 else None
+
+
 def promotions_in_body(recipient, subject, body):
     subject_discount = PROMO_TYPE.search(subject)
+    order_type = None
     for match in PROMO_CODE.finditer(body):
         discount = subject_discount
         if not discount:
@@ -138,11 +152,13 @@ def promotions_in_body(recipient, subject, body):
             preceding = list(PROMO_TYPE.finditer(body, 0, match.start()))
             discount = preceding[-1] if preceding else PROMO_TYPE.search(body, match.end())
         if discount:
-            yield recipient, match.group(1), discount.group(1)
+            if order_type is None:
+                order_type = order_type_in(subject) or order_type_in(body) or UNKNOWN_ORDER
+            yield recipient, match.group(1), discount.group(1), order_type
 
 
 def extract_promotions(msg, imap_email):
-    """Return (recipient, code, type) triples for Zalando messages and forwards."""
+    """Return the recipient, code, discount, and order type for each offer."""
     direct = is_zalando_sender(msg.get("From"))
     subject = str(msg.get("Subject", ""))
     parts = list(message_parts(msg))
@@ -155,9 +171,9 @@ def extract_promotions(msg, imap_email):
             if data:
                 yield from extract_promotions(PARSER.parsebytes(data), imap_email)
 
-    # Plain and HTML are usually two renditions of the same offer.
+    # HTML can supply the order type when the plain rendition omits it.
+    promotions = {}
     for content_type in ("text/plain", "text/html"):
-        found = False
         for part in parts:
             if part.get_content_type() != content_type or part.is_attachment():
                 continue
@@ -168,10 +184,12 @@ def extract_promotions(msg, imap_email):
                 sections = forwarded_sections(body, imap_email)
             for recipient, original_subject, section in sections:
                 for promotion in promotions_in_body(recipient, original_subject, section):
-                    yield promotion
-                    found = True
-        if found:
+                    key = promotion[:2]
+                    if key not in promotions or promotions[key][3] == UNKNOWN_ORDER:
+                        promotions[key] = promotion
+        if promotions and all(promotion[3] != UNKNOWN_ORDER for promotion in promotions.values()):
             break
+    yield from promotions.values()
 
 
 def connect_imap(config):
@@ -208,11 +226,14 @@ def mailboxes(mail, requested):
     return ["INBOX"]
 
 
+def format_imap_date(day):
+    return f"{day.day:02}-{MONTHS[day.month - 1]}-{day.year:04}"
+
+
 def search_uids(mail, since):
     # IMAP compares the server's calendar date. Include the adjacent day and
     # apply the exact local date to INTERNALDATE below.
-    day = since - timedelta(days=1)
-    imap_date = f"{day.day:02}-{MONTHS[day.month - 1]}-{day.year:04}"
+    imap_date = format_imap_date(since - timedelta(days=1))
     criteria = ["OR", "FROM", '"zalando"', "TEXT", '"zalando"']
     if "X-GM-EXT-1" in mail.capabilities:
         criteria = ["OR", *criteria, "X-GM-RAW", '"has:attachment"']
@@ -242,10 +263,53 @@ def fetch_batch(mail, uids):
         raise RuntimeError("Some IMAP messages changed folders during the download")
 
 
+def classify_from_earlier_messages(mail, folders, rows, since, imap_email):
+    """Look for the original offer behind a reminder without exporting earlier messages."""
+    unknown = {key: row[3] for key, row in rows.items() if row[4] == UNKNOWN_ORDER}
+    if not unknown:
+        return
+    codes = sorted({code for _, code in unknown})
+    print(f"Checking earlier messages for {len(codes)} unclassified codes.", flush=True)
+    before = format_imap_date(since + timedelta(days=1))
+    evidence = {}
+    for folder in folders:
+        status, _ = mail.select(folder, readonly=True)
+        if status != "OK":
+            raise RuntimeError(f"Could not open {folder}")
+        candidates = set()
+        for offset in range(0, len(codes), 12):
+            batch = codes[offset:offset + 12]
+            criteria = ["OR"] * (len(batch) - 1)
+            for code in batch:
+                criteria.extend(["BODY", f'"{code}"'])
+            status, data = mail.uid("SEARCH", None, "BEFORE", before, *criteria)
+            if status != "OK":
+                raise RuntimeError("IMAP search for earlier offers failed")
+            candidates.update((data[0] or b"").split())
+        uids = sorted(candidates, key=int)
+        for offset in range(0, len(uids), 25):
+            for received, raw in fetch_batch(mail, uids[offset:offset + 25]):
+                if received.date() >= since:
+                    continue
+                msg = PARSER.parsebytes(raw)
+                for recipient, code, discount, order_type in extract_promotions(msg, imap_email):
+                    key = recipient.casefold(), code
+                    if unknown.get(key) == discount and order_type != UNKNOWN_ORDER:
+                        evidence.setdefault(key, set()).add(order_type)
+
+    resolved = 0
+    for key, order_types in evidence.items():
+        if len(order_types) == 1:
+            rows[key] = (*rows[key][:4], order_types.pop())
+            resolved += 1
+    print(f"Classified {resolved} codes from earlier messages.", flush=True)
+
+
 def extract_codes(config, since, requested_folders=None):
     rows = {}
     with connect_imap(config) as mail:
-        for folder in mailboxes(mail, requested_folders):
+        folders = mailboxes(mail, requested_folders)
+        for folder in folders:
             status, _ = mail.select(folder, readonly=True)
             if status != "OK":
                 raise RuntimeError(f"Could not open {folder}")
@@ -267,10 +331,14 @@ def extract_codes(config, since, requested_folders=None):
                         and PROMO_TYPE.search(str(msg.get("Subject", "")))
                     ):
                         unparsed_offers += 1
-                    for recipient, code, promo_type in promotions:
+                    for recipient, code, promo_type, order_type in promotions:
                         key = recipient.casefold(), code
-                        if key not in rows or received < rows[key][0]:
-                            rows[key] = received, recipient, code, promo_type
+                        row = received, recipient, code, promo_type, order_type
+                        if key in rows:
+                            row, other = sorted((rows[key], row), key=lambda item: item[0])
+                            if row[4] == UNKNOWN_ORDER:
+                                row = (*row[:4], other[4])
+                        rows[key] = row
                 if offset % 250 == 225:
                     print(f"{folder}: {candidates}/{len(uids)} candidates checked", flush=True)
             print(
@@ -279,6 +347,7 @@ def extract_codes(config, since, requested_folders=None):
                 "and no recognized code.",
                 flush=True,
             )
+        classify_from_earlier_messages(mail, folders, rows, since, config["email"])
     return sorted(rows.values())
 
 
@@ -292,8 +361,10 @@ def save_codes_to_csv(rows, path):
             temporary_path = Path(stream.name)
             writer = csv.writer(stream)
             writer.writerow(FIELDS)
-            for received, recipient, code, promo_type in rows:
-                writer.writerow([recipient, code, received.isoformat(timespec="seconds"), promo_type, ""])
+            for received, recipient, code, promo_type, order_type in rows:
+                writer.writerow(
+                    [recipient, code, received.isoformat(timespec="seconds"), promo_type, order_type, ""]
+                )
         temporary_path.replace(path)
     finally:
         if temporary_path:
