@@ -26,6 +26,17 @@ ZALANDO_DOMAIN = re.compile(
     r"(?:[a-z0-9-]+\.)*zalando\.(?:[a-z]{2,3}|co\.[a-z]{2})", re.IGNORECASE
 )
 PROMO_TYPE = re.compile(r"(?<![\d.,])(30|25|20)\s*%")
+ANY_PERCENT = re.compile(r"(?<![\d.,])\d{1,3}\s*%")
+# Subjects worth downloading in full; everything else is skipped from its headers.
+OFFER_SUBJECT = re.compile(
+    r"%|\b(?:code|coupon|promo|r[ée]duction|discount|rabatt|gutschein)", re.IGNORECASE
+)
+SIGNING_DOMAIN = re.compile(r"\bheader\.[id]=@?([A-Za-z0-9.-]+)")
+HEADER_ITEMS = "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT AUTHENTICATION-RESULTS)])"
+MESSAGE_ITEMS = "(UID INTERNALDATE BODY.PEEK[])"
+# Each IMAP command costs a round trip, so batches are large.
+HEADER_BATCH = 5000
+MESSAGE_BATCH = 100
 ORDER_TYPE = re.compile(
     r"\b(?:(?P<premiere_commande>(?:premi[eè]re|1(?:re|ère))\s+commande"
     r"|premier\s+achat|first\s+(?:order|purchase))"
@@ -87,6 +98,30 @@ def is_zalando_sender(header):
     return sender is not None and ZALANDO_DOMAIN.fullmatch(sender.rsplit("@", 1)[1]) is not None
 
 
+def is_relayed_zalando(msg):
+    """Recognize mail relayed by an alias service such as iCloud Hide My Email.
+
+    The relay rewrites From to its own address, keeps the "Zalando" display
+    name, and leaves Zalando's DKIM signature for the receiving server to report.
+    """
+    sender = msg.get("From")
+    if hasattr(sender, "addresses"):
+        names = " ".join(address.display_name or "" for address in sender.addresses)
+    else:
+        names = str(sender or "").split("<")[0]
+    if "zalando" not in names.lower():
+        return False
+    results = " ".join(str(value) for value in msg.get_all("Authentication-Results", []))
+    return any(
+        ZALANDO_DOMAIN.fullmatch(domain.rstrip("."))
+        for domain in SIGNING_DOMAIN.findall(results)
+    )
+
+
+def is_zalando_message(msg):
+    return is_zalando_sender(msg.get("From")) or is_relayed_zalando(msg)
+
+
 def extract_recipient_email(msg, imap_email):
     for header in ("X-Original-To", "To", "Envelope-To", "Delivered-To"):
         recipient = extract_email_from_header(msg.get(header))
@@ -144,6 +179,10 @@ def order_type_in(text):
 
 def promotions_in_body(recipient, subject, body):
     subject_discount = PROMO_TYPE.search(subject)
+    if not subject_discount and ANY_PERCENT.search(subject):
+        # The subject announces another discount (10%, 15%...): a 20/25/30%
+        # found elsewhere in the body does not describe this code.
+        return
     order_type = None
     for match in PROMO_CODE.finditer(body):
         discount = subject_discount
@@ -159,7 +198,7 @@ def promotions_in_body(recipient, subject, body):
 
 def extract_promotions(msg, imap_email):
     """Return the recipient, code, discount, and order type for each offer."""
-    direct = is_zalando_sender(msg.get("From"))
+    direct = is_zalando_message(msg)
     subject = str(msg.get("Subject", ""))
     parts = list(message_parts(msg))
     for part in parts:
@@ -240,25 +279,40 @@ def search_uids(mail, since):
     status, data = mail.uid("SEARCH", None, "SINCE", imap_date, *criteria)
     if status != "OK":
         raise RuntimeError("IMAP message search failed")
-    return (data[0] or b"").split()
+    return sorted((data[0] or b"").split(), key=int)
 
 
-def fetch_batch(mail, uids):
-    status, data = mail.uid("FETCH", b",".join(uids), "(UID INTERNALDATE BODY.PEEK[])")
+def uid_set(uids):
+    """Write sorted UIDs as an IMAP sequence set, folding consecutive runs."""
+    runs = []
+    for uid in map(int, uids):
+        if runs and uid == runs[-1][1] + 1:
+            runs[-1][1] = uid
+        else:
+            runs.append([uid, uid])
+    return ",".join(str(a) if a == b else f"{a}:{b}" for a, b in runs)
+
+
+def fetch_batch(mail, uids, items=MESSAGE_ITEMS):
+    """Yield the UID, receipt time, and requested bytes of each message."""
+    status, data = mail.uid("FETCH", uid_set(uids), items)
     if status != "OK":
         raise RuntimeError("IMAP message download failed")
     found = set()
-    for item in data:
+    for index, item in enumerate(data):
         if not isinstance(item, tuple):
             continue
         metadata, raw = item
+        # Servers may send some attributes after the literal.
+        if index + 1 < len(data) and isinstance(data[index + 1], bytes):
+            metadata += data[index + 1]
         uid = re.search(rb"\bUID (\d+)\b", metadata)
         internal_date = re.search(rb'\bINTERNALDATE "([^"]+)"', metadata)
         if not uid or not internal_date:
             raise RuntimeError("IMAP response is missing a UID or receipt date")
         found.add(uid.group(1))
         received = parsedate_to_datetime(internal_date.group(1).decode("ascii"))
-        yield received.astimezone(), raw
+        yield uid.group(1), received.astimezone(), raw
     if found != set(uids):
         raise RuntimeError("Some IMAP messages changed folders during the download")
 
@@ -287,8 +341,8 @@ def classify_from_earlier_messages(mail, folders, rows, since, imap_email):
                 raise RuntimeError("IMAP search for earlier offers failed")
             candidates.update((data[0] or b"").split())
         uids = sorted(candidates, key=int)
-        for offset in range(0, len(uids), 25):
-            for received, raw in fetch_batch(mail, uids[offset:offset + 25]):
+        for offset in range(0, len(uids), MESSAGE_BATCH):
+            for _, received, raw in fetch_batch(mail, uids[offset:offset + MESSAGE_BATCH]):
                 if received.date() >= since:
                     continue
                 msg = PARSER.parsebytes(raw)
@@ -315,19 +369,34 @@ def extract_codes(config, since, requested_folders=None):
                 raise RuntimeError(f"Could not open {folder}")
             uids = search_uids(mail, since)
             print(f"{folder}: {len(uids)} candidates", flush=True)
-            candidates = accepted = matched = unparsed_offers = 0
-            for offset in range(0, len(uids), 25):
-                for received, raw in fetch_batch(mail, uids[offset:offset + 25]):
-                    candidates += 1
+            accepted = matched = unparsed_offers = 0
+            # Read the small headers of every candidate, then download only the
+            # messages that can hold an offer: Zalando mail (direct or relayed)
+            # with an offer-like subject, and mail from anyone else (forwards).
+            selected = []
+            for offset in range(0, len(uids), HEADER_BATCH):
+                for uid, received, raw in fetch_batch(mail, uids[offset:offset + HEADER_BATCH], HEADER_ITEMS):
                     if received.date() < since:
                         continue
                     accepted += 1
+                    headers = PARSER.parsebytes(raw)
+                    if (
+                        not is_zalando_message(headers)
+                        or OFFER_SUBJECT.search(str(headers.get("Subject", "")))
+                    ):
+                        selected.append(uid)
+                if len(uids) > HEADER_BATCH:
+                    checked = min(offset + HEADER_BATCH, len(uids))
+                    print(f"{folder}: {checked}/{len(uids)} headers read", flush=True)
+            print(f"{folder}: downloading {len(selected)} messages", flush=True)
+            for offset in range(0, len(selected), MESSAGE_BATCH):
+                for _, received, raw in fetch_batch(mail, selected[offset:offset + MESSAGE_BATCH]):
                     msg = PARSER.parsebytes(raw)
                     promotions = list(extract_promotions(msg, config["email"]))
                     if promotions:
                         matched += 1
                     elif (
-                        is_zalando_sender(msg.get("From"))
+                        is_zalando_message(msg)
                         and PROMO_TYPE.search(str(msg.get("Subject", "")))
                     ):
                         unparsed_offers += 1
@@ -339,8 +408,6 @@ def extract_codes(config, since, requested_folders=None):
                             if row[4] == UNKNOWN_ORDER:
                                 row = (*row[:4], other[4])
                         rows[key] = row
-                if offset % 250 == 225:
-                    print(f"{folder}: {candidates}/{len(uids)} candidates checked", flush=True)
             print(
                 f"{folder}: {accepted} candidates in range, {matched} promo messages, "
                 f"{unparsed_offers} Zalando messages with a percentage in the subject "

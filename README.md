@@ -17,7 +17,11 @@ From the project directory, run:
 python main.py --since 2026-11-03
 ```
 
-The start date is inclusive and uses your computer's local time zone. The script scans `INBOX` and the spam folder when it can find it. Use `--mailbox` once per folder to specify folder names, or `--output path/to/codes.csv` to set the destination.
+The start date is inclusive and uses your computer's local time zone. The script scans `INBOX` and the spam folder when it can find it.
+
+To stay fast on large mailboxes, the script first reads only the headers of each candidate, then downloads Zalando messages whose subject looks like an offer (a percentage, or a word such as "code", "promo", or "réduction") and every candidate from another sender, which may be a forward. A Zalando message with a code but none of these in its subject is skipped. When the subject announces another discount such as 10% or 15%, its code is ignored.
+
+Mail relayed by an alias service such as iCloud Hide My Email is treated as Zalando mail when the sender name is "Zalando" and the receiving server reports a Zalando DKIM signature. The alias address is exported as the recipient. Use `--mailbox` once per folder to specify folder names, or `--output path/to/codes.csv` to set the destination.
 
 If `config.json` is absent, the script prompts for the server and credentials. To use a different local profile, pass `--config config.work.json`. Git ignores `config.json`, local `config.*.json` profiles, the entire `template/` directory, and CSV exports. The example config is intended for GitHub.
 
