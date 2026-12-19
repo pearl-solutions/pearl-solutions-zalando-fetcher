@@ -17,6 +17,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+# A SEARCH answer is one line of UIDs; imaplib's 1 MB default fails past ~120,000 matches.
+imaplib._MAXLINE = 100_000_000
 
 FIELDS = ("email", "code", "receive_date", "promo_type", "order_type", "notes")
 PARSER = BytesParser(policy=policy.default)
@@ -273,7 +275,11 @@ def search_uids(mail, since):
     # IMAP compares the server's calendar date. Include the adjacent day and
     # apply the exact local date to INTERNALDATE below.
     imap_date = format_imap_date(since - timedelta(days=1))
-    criteria = ["OR", "FROM", '"zalando"', "TEXT", '"zalando"']
+    # PROMO_CODE needs one of these words, so the server can drop the newsletters.
+    criteria = [
+        '(OR FROM "zalando" TEXT "zalando"'
+        ' OR OR OR BODY "code" BODY "promo" BODY "discount" BODY "coupon")'
+    ]
     if "X-GM-EXT-1" in mail.capabilities:
         criteria = ["OR", *criteria, "X-GM-RAW", '"has:attachment"']
     status, data = mail.uid("SEARCH", None, "SINCE", imap_date, *criteria)
